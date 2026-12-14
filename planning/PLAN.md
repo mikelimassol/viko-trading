@@ -12,7 +12,7 @@ This is the capstone project for an agentic AI coding course. It is built entire
 
 ### First Launch
 
-The user runs a single Docker command (or a provided start script). A browser opens to `http://localhost:8000`. No login, no signup. They immediately see:
+The user runs the start script for their platform, which starts the app and its PostgreSQL database with docker compose. A browser opens to `http://localhost:8000`. No login, no signup. They immediately see:
 
 - A watchlist of 10 default tickers with live-updating prices in a grid
 - $10,000 in virtual cash
@@ -45,26 +45,31 @@ The user runs a single Docker command (or a provided start script). A browser op
 
 ## 3. Architecture Overview
 
-### Single Container, Single Port
+### Two Compose Services, Single Port
 
 ```
 ┌─────────────────────────────────────────────────┐
-│  Docker Container (port 8000)                   │
+│  app service (port 8000)                        │
 │                                                 │
 │  FastAPI (Python/uv)                            │
 │  ├── /api/*          REST endpoints             │
 │  ├── /api/stream/*   SSE streaming              │
-│  └── /*              Static file serving         │
-│                      (Next.js export)            │
+│  └── /*              Static file serving        │
+│                      (Next.js export)           │
 │                                                 │
-│  SQLite database (volume-mounted)               │
-│  Background task: market data polling/sim        │
+│  Background task: market data polling/sim       │
+│  Entrypoint: alembic upgrade head → uvicorn     │
+└───────────────────────┬─────────────────────────┘
+                        │ DATABASE_URL (psycopg 3)
+┌───────────────────────┴─────────────────────────┐
+│  db service: PostgreSQL 17 (internal only)      │
+│  Data in named volume `finally-pgdata`          │
 └─────────────────────────────────────────────────┘
 ```
 
 - **Frontend**: Next.js with TypeScript, built as a static export (`output: 'export'`), served by FastAPI as static files
 - **Backend**: FastAPI (Python), managed as a `uv` project
-- **Database**: SQLite, single file at `db/finally.db`, volume-mounted for persistence
+- **Database**: PostgreSQL 17 in its own compose service, data in the named Docker volume `finally-pgdata`. The backend uses SQLAlchemy 2.x mapped models with an async engine and the psycopg 3 driver (`postgresql+psycopg://`); the same URL works for Alembic's sync engine. The schema changes only through Alembic migrations (see §7 and `.claude/rules/database.md`)
 - **Real-time data**: Server-Sent Events (SSE) — simpler than WebSockets, one-way server→client push, works everywhere
 - **AI integration**: LiteLLM → OpenRouter (Cerebras for fast inference), with structured outputs for trade execution
 - **Market data**: Environment-variable driven — simulator by default, real data via Massive API if key provided
@@ -75,8 +80,8 @@ The user runs a single Docker command (or a provided start script). A browser op
 |---|---|
 | SSE over WebSockets | One-way push is all we need; simpler, no bidirectional complexity, universal browser support |
 | Static Next.js export | Single origin, no CORS issues, one port, one container, simple deployment |
-| SQLite over Postgres | No auth = no multi-user = no need for a database server; self-contained, zero config |
-| Single Docker container | Students run one command; no docker-compose for production, no service orchestration |
+| PostgreSQL + Alembic | Real constraints and versioned migrations, follows the shared database conventions, ready for multi-user later without a database switch |
+| Docker compose (app + db) | Students still run one start script; compose starts Postgres, waits for its health check, then starts the app |
 | uv for Python | Fast, modern Python project management; reproducible lockfile; what students should learn |
 | Market orders only | Eliminates order book, limit order logic, partial fills — dramatically simpler portfolio math |
 
@@ -88,30 +93,40 @@ The user runs a single Docker command (or a provided start script). A browser op
 finally/
 ├── frontend/                 # Next.js TypeScript project (static export)
 ├── backend/                  # FastAPI uv project (Python)
-│   └── db/                   # Schema definitions, seed data, migration logic
+│   ├── app/
+│   │   ├── api/              # Routes; api/schemas.py holds Pydantic schemas
+│   │   ├── services/         # Business logic
+│   │   └── repositories/     # Data access; models.py holds SQLAlchemy mapped models
+│   ├── alembic/              # Migrations (schema and seed data)
+│   ├── alembic.ini
+│   ├── entrypoint.sh         # alembic upgrade head, then uvicorn
+│   └── tests/                # unit/, api/, integration/
 ├── planning/                 # Project-wide documentation for agents
 │   ├── PLAN.md               # This document
 │   └── ...                   # Additional agent reference docs
 ├── scripts/
-│   ├── start_mac.sh          # Launch Docker container (macOS/Linux)
-│   ├── stop_mac.sh           # Stop Docker container (macOS/Linux)
-│   ├── start_windows.ps1     # Launch Docker container (Windows PowerShell)
-│   └── stop_windows.ps1      # Stop Docker container (Windows PowerShell)
+│   ├── start-mac.sh          # docker compose up (macOS)
+│   ├── stop-mac.sh           # docker compose down (macOS)
+│   ├── start-linux.sh        # docker compose up (Linux)
+│   ├── stop-linux.sh         # docker compose down (Linux)
+│   ├── start-windows.ps1     # docker compose up (Windows PowerShell)
+│   └── stop-windows.ps1      # docker compose down (Windows PowerShell)
 ├── test/                     # Playwright E2E tests + docker-compose.test.yml
-├── db/                       # Volume mount target (SQLite file lives here at runtime)
-│   └── .gitkeep              # Directory exists in repo; finally.db is gitignored
+├── .claude/rules/database.md # Database rule: schema source of truth, kept in sync with migrations
 ├── Dockerfile                # Multi-stage build (Node → Python)
-├── docker-compose.yml        # Optional convenience wrapper
-├── .env                      # Environment variables (gitignored, .env.example committed)
+├── docker-compose.yml        # app + db services, named volume finally-pgdata
+├── .env                      # Environment variables (gitignored)
+├── .env.example              # Committed template for .env
 └── .gitignore
 ```
 
 ### Key Boundaries
 
 - **`frontend/`** is a self-contained Next.js project. It knows nothing about Python. It talks to the backend via `/api/*` endpoints and `/api/stream/*` SSE endpoints. Internal structure is up to the Frontend Engineer agent.
-- **`backend/`** is a self-contained uv project with its own `pyproject.toml`. It owns all server logic including database initialization, schema, seed data, API routes, SSE streaming, market data, and LLM integration. Internal structure is up to the Backend/Market Data agents.
-- **`backend/db/`** contains schema SQL definitions and seed logic. The backend lazily initializes the database on first request — creating tables and seeding default data if the SQLite file doesn't exist or is empty.
-- **`db/`** at the top level is the runtime volume mount point. The SQLite file (`db/finally.db`) is created here by the backend and persists across container restarts via Docker volume.
+- **`backend/`** is a self-contained uv project with its own `pyproject.toml`. It owns all server logic including the SQLAlchemy models, migrations, seed data, API routes, SSE streaming, market data, and LLM integration. It follows the layering in `~/.claude/rules/python-conventions.md`: routes in `api/`, business logic in `services/`, data access in `repositories/`.
+- **`backend/alembic/`** holds every schema change and the default seed data as Alembic migrations. Nothing creates tables at runtime (`Base.metadata.create_all()` is not used).
+- **`.claude/rules/database.md`** documents every table, column, constraint, index and invariant. It is updated in the same change as each migration.
+- **Database files** live only in the named Docker volume `finally-pgdata`, mounted into the `db` service. There is no database directory in the repo.
 - **`planning/`** contains project-wide documentation, including this plan. All agents reference files here as the shared contract.
 - **`test/`** contains Playwright E2E tests and supporting infrastructure (e.g., `docker-compose.test.yml`). Unit tests live within `frontend/` and `backend/` respectively, following each framework's conventions.
 - **`scripts/`** contains start/stop scripts that wrap Docker commands.
@@ -130,6 +145,14 @@ MASSIVE_API_KEY=
 
 # Optional: Set to "true" for deterministic mock LLM responses (testing)
 LLM_MOCK=false
+
+# Required: PostgreSQL credentials (used by the db service and in DATABASE_URL)
+POSTGRES_USER=finally
+POSTGRES_PASSWORD=change-me
+POSTGRES_DB=finally
+
+# Required: connection string for the backend and Alembic (host is the compose service name)
+DATABASE_URL=postgresql+psycopg://finally:change-me@db:5432/finally
 ```
 
 ### Behavior
@@ -137,7 +160,9 @@ LLM_MOCK=false
 - If `MASSIVE_API_KEY` is set and non-empty → backend uses Massive REST API for market data
 - If `MASSIVE_API_KEY` is absent or empty → backend uses the built-in market simulator
 - If `LLM_MOCK=true` → backend returns deterministic mock LLM responses (for E2E tests)
-- The backend reads `.env` from the project root (mounted into the container or read via docker `--env-file`)
+- The backend reads `.env` from the project root through compose's `env_file`
+- The backend and Alembic read the connection string only from `DATABASE_URL`; credentials are never hard-coded and live only in the git-ignored `.env` (`.env.example` holds placeholders)
+- The Postgres image reads `POSTGRES_*` only when its volume is empty. Changing the password later means changing it inside Postgres (`ALTER USER`) or recreating the volume
 
 ---
 
@@ -183,65 +208,48 @@ Both the simulator and the Massive client implement the same abstract interface.
 
 ## 7. Database
 
-### SQLite with Lazy Initialization
+PostgreSQL 17, accessed through SQLAlchemy 2.x and changed only through Alembic. The user-level rules in `~/.claude/rules/database.md` and `~/.claude/rules/python-conventions.md` apply; the project rule `.claude/rules/database.md` is the source of truth for the schema and wins where they differ.
 
-The backend checks for the SQLite database on startup (or first request). If the file doesn't exist or tables are missing, it creates the schema and seeds default data. This means:
+### Migrations at Startup
 
-- No separate migration step
-- No manual database setup
-- Fresh Docker volumes start with a clean, seeded database automatically
+The `app` container starts only after the `db` health check passes. Its entrypoint runs `alembic upgrade head`, then starts uvicorn. This means:
+
+- No manual database setup: a fresh volume is migrated and seeded on first start
+- Repeat startup is safe: Alembic applies only migrations not yet recorded, so existing rows are never overwritten
+- The default seed data (below) is inserted by a data migration, so it runs exactly once per database
+- Nothing calls `Base.metadata.create_all()`; every schema change is a new migration, and `.claude/rules/database.md` is updated in the same change
+
+### Sessions and Data Access
+
+- Routes get an `AsyncSession` from one request-scoped dependency, `get_session`. It commits after the route returns and before the response is sent, and rolls back if the route raises.
+- Background tasks (30-second portfolio snapshots, the startup load of `watchlist ∪ positions` for the market source) open and close their own session explicitly with `async with session_factory() as session:`.
+- Dependencies flow routes → services → repositories. Repositories use mapped models with `select()`, `insert()`, `update()` and `delete()`; no handwritten SQL for ordinary reads and writes.
+- Money and quantities are `Decimal` in services and `NUMERIC` in the database. Prices from the in-memory cache (floats) are converted with `Decimal(str(price))` before they are stored. The API serialises them as JSON numbers.
 
 ### Schema
 
-All tables include a `user_id` column defaulting to `"default"`. This is hardcoded for now (single-user) but enables future multi-user support without schema migration.
+The single-user model uses `user_id = 'default'` everywhere. `user_id` is a foreign key to `users_profile.id`, so multi-user support later needs a migration only for auth-related additions. Full detail, indexes and the reasons for each choice are in `.claude/rules/database.md`.
 
-**users_profile** — User state (cash balance)
-- `id` TEXT PRIMARY KEY (default: `"default"`)
-- `cash_balance` REAL (default: `10000.0`)
-- `created_at` TEXT (ISO timestamp)
+| Table | Columns | Constraints and indexes |
+|---|---|---|
+| `users_profile` | `id` TEXT PK (default `'default'`), `cash_balance` NUMERIC(14,2) NOT NULL (default `10000.00`), `created_at` TIMESTAMPTZ NOT NULL (default `now()`) | CHECK `cash_balance >= 0` |
+| `watchlist` | `id` UUID PK, `user_id` TEXT NOT NULL (default `'default'`), `ticker` VARCHAR(10) NOT NULL, `added_at` TIMESTAMPTZ NOT NULL | FK `user_id` → `users_profile.id`; UNIQUE `(user_id, ticker)` |
+| `positions` | `id` UUID PK, `user_id` TEXT NOT NULL, `ticker` VARCHAR(10) NOT NULL, `quantity` NUMERIC(18,6) NOT NULL, `avg_cost` NUMERIC(18,6) NOT NULL, `updated_at` TIMESTAMPTZ NOT NULL | FK `user_id`; UNIQUE `(user_id, ticker)`; CHECK `quantity > 0`; CHECK `avg_cost > 0` |
+| `trades` | `id` UUID PK, `user_id` TEXT NOT NULL, `ticker` VARCHAR(10) NOT NULL, `side` TEXT NOT NULL, `quantity` NUMERIC(18,6) NOT NULL, `price` NUMERIC(14,2) NOT NULL, `executed_at` TIMESTAMPTZ NOT NULL | FK `user_id`; CHECK `side IN ('buy','sell')`; CHECK `quantity > 0`; CHECK `price > 0`; index `(user_id, executed_at)` |
+| `portfolio_snapshots` | `id` UUID PK, `user_id` TEXT NOT NULL, `total_value` NUMERIC(16,2) NOT NULL, `recorded_at` TIMESTAMPTZ NOT NULL | FK `user_id`; CHECK `total_value >= 0`; index `(user_id, recorded_at)` |
+| `chat_messages` | `id` UUID PK, `user_id` TEXT NOT NULL, `role` TEXT NOT NULL, `content` TEXT NOT NULL, `actions` JSONB NULL, `created_at` TIMESTAMPTZ NOT NULL | FK `user_id`; CHECK `role IN ('user','assistant')`; index `(user_id, created_at)` |
 
-**watchlist** — Tickers the user is watching
-- `id` TEXT PRIMARY KEY (UUID)
-- `user_id` TEXT (default: `"default"`)
-- `ticker` TEXT
-- `added_at` TEXT (ISO timestamp)
-- UNIQUE constraint on `(user_id, ticker)`
-
-**positions** — Current holdings (one row per ticker per user)
-- `id` TEXT PRIMARY KEY (UUID)
-- `user_id` TEXT (default: `"default"`)
-- `ticker` TEXT
-- `quantity` REAL (fractional shares supported)
-- `avg_cost` REAL
-- `updated_at` TEXT (ISO timestamp)
-- UNIQUE constraint on `(user_id, ticker)`
-
-**trades** — Trade history (append-only log)
-- `id` TEXT PRIMARY KEY (UUID)
-- `user_id` TEXT (default: `"default"`)
-- `ticker` TEXT
-- `side` TEXT (`"buy"` or `"sell"`)
-- `quantity` REAL (fractional shares supported)
-- `price` REAL
-- `executed_at` TEXT (ISO timestamp)
-
-**portfolio_snapshots** — Portfolio value over time (for P&L chart). Recorded every 30 seconds by a background task, and immediately after each trade execution.
-- `id` TEXT PRIMARY KEY (UUID)
-- `user_id` TEXT (default: `"default"`)
-- `total_value` REAL
-- `recorded_at` TEXT (ISO timestamp)
-
-**chat_messages** — Conversation history with LLM
-- `id` TEXT PRIMARY KEY (UUID)
-- `user_id` TEXT (default: `"default"`)
-- `role` TEXT (`"user"` or `"assistant"`)
-- `content` TEXT
-- `actions` TEXT (JSON — trades executed, watchlist changes made; null for user messages)
-- `created_at` TEXT (ISO timestamp)
+- UUID primary keys are generated by the app (`uuid.uuid4`) and every `user_id` defaults to `'default'`.
+- `positions` holds one row per ticker per user; the row is deleted when a sell brings its quantity to zero.
+- `trades` is append-only: rows are never updated or deleted.
+- `portfolio_snapshots` is written every 30 seconds by a background task and immediately after each trade.
+- `chat_messages.actions` holds the trades executed and watchlist changes made for an assistant message; it is null for user messages.
 
 ### Default Seed Data
 
-- One user profile: `id="default"`, `cash_balance=10000.0`
+Inserted by a data migration:
+
+- One user profile: `id='default'`, `cash_balance=10000.00`
 - Ten watchlist entries: AAPL, GOOGL, MSFT, AMZN, TSLA, NVDA, META, JPM, V, NFLX
 
 ---
@@ -382,44 +390,41 @@ Stage 1: Node 20 slim
 
 Stage 2: Python 3.12 slim
   - Install uv
-  - Copy backend/
+  - Copy backend/ (including alembic/, alembic.ini and entrypoint.sh)
   - uv sync (install Python dependencies from lockfile)
   - Copy frontend build output into a static/ directory
   - Expose port 8000
-  - CMD: uvicorn serving FastAPI app
+  - ENTRYPOINT: entrypoint.sh (alembic upgrade head, then exec uvicorn serving the FastAPI app)
 ```
 
 FastAPI serves the static frontend files and all API routes on port 8000.
 
-### Docker Volume
+### Docker Compose
 
-The SQLite database persists via a named Docker volume:
+`docker-compose.yml` at the project root defines two services and one named volume:
 
-```bash
-docker run -v finally-data:/app/db -p 8000:8000 --env-file .env finally
-```
+- **`db`**: `postgres:17`, `env_file: .env` (reads `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`), data in the named volume `finally-pgdata` mounted at `/var/lib/postgresql/data`, health check with `pg_isready`. No port is published to the host.
+- **`app`**: built from the Dockerfile, `env_file: .env`, port `8000:8000`, `depends_on: db: condition: service_healthy`, and a health check on `GET /api/health` so `docker compose up --wait` returns only when the app is ready.
 
-The `db/` directory in the project root maps to `/app/db` in the container. The backend writes `finally.db` to this path.
+The data survives container restarts, rebuilds and ordinary `docker compose down`. Only `docker compose down --volumes` deletes it.
 
 ### Start/Stop Scripts
 
-**`scripts/start_mac.sh`** (macOS/Linux):
-- Builds the Docker image if not already built (or if `--build` flag passed)
-- Runs the container with the volume mount, port mapping, and `.env` file
-- Prints the URL to access the app
-- Optionally opens the browser
+All scripts work from any directory: they resolve the repo root from the script's own location and pass it to compose as `--project-directory`.
 
-**`scripts/stop_mac.sh`** (macOS/Linux):
-- Stops and removes the running container
-- Does NOT remove the volume (data persists)
+**`scripts/start-mac.sh`** / **`scripts/start-linux.sh`** (POSIX `sh`, `set -eu`) and **`scripts/start-windows.ps1`** (`$ErrorActionPreference = 'Stop'`, passes on `$LASTEXITCODE`):
+- Fail with a hint to copy `.env.example` if `.env` is missing
+- Run `docker compose up --build --detach --wait`
+- Print the app URL (`http://localhost:8000`)
 
-**`scripts/start_windows.ps1`** / **`scripts/stop_windows.ps1`**: PowerShell equivalents for Windows.
+**`scripts/stop-mac.sh`** / **`scripts/stop-linux.sh`** / **`scripts/stop-windows.ps1`**:
+- Run `docker compose down`, never with `--volumes`, so the data volume survives
 
-All scripts should be idempotent — safe to run multiple times.
+All scripts are idempotent: safe to run multiple times.
 
 ### Optional Cloud Deployment
 
-The container is designed to deploy to AWS App Runner, Render, or any container platform. A Terraform configuration for App Runner may be provided in a `deploy/` directory as a stretch goal, but is not part of the core build.
+The app image is designed to deploy to AWS App Runner, Render, or any container platform, pointed at a managed PostgreSQL through `DATABASE_URL`; the entrypoint migrates it on start. A Terraform configuration for App Runner may be provided in a `deploy/` directory as a stretch goal, but is not part of the core build.
 
 ---
 
@@ -432,6 +437,19 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 - Portfolio: trade execution logic, P&L calculations, edge cases (selling more than owned, buying with insufficient cash, selling at a loss)
 - LLM: structured output parsing handles all valid schemas, graceful handling of malformed responses, trade validation within chat flow
 - API routes: correct status codes, response shapes, error handling
+- Persistence: repositories, constraints and seed data against a real database
+
+**Backend test layout** (per `~/.claude/rules/python-conventions.md`):
+- `tests/unit/`: pure service and validation tests; the LLM is stubbed at the provider boundary
+- `tests/api/`: HTTP contract tests with a fresh app from the app factory and `TestClient` used as a context manager; no Docker, credentials or network
+- `tests/integration/`: production models, engine factory and repositories against a real PostgreSQL migrated with `alembic upgrade head`, isolated per test
+
+**Schema change checks** (required before any migration is done, against a real PostgreSQL):
+- `alembic upgrade head`, `alembic downgrade base` and `alembic upgrade head` again run cleanly
+- `alembic check` reports no drift between models and migrations
+- Data survives repeat startup (seed rows are not duplicated or overwritten)
+- Constraints reject invalid rows (negative cash, zero quantity, unknown `side` or `role`, duplicate watchlist ticker)
+- A saved row survives `docker compose down` and a restart with the named volume
 
 **Frontend (React Testing Library or similar)**:
 - Component rendering with mock data
@@ -442,7 +460,7 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 
 ### E2E Tests (in `test/`)
 
-**Infrastructure**: A separate `docker-compose.test.yml` in `test/` that spins up the app container plus a Playwright container. This keeps browser dependencies out of the production image.
+**Infrastructure**: A separate `docker-compose.test.yml` in `test/` that spins up the `db` service (with its own throwaway volume), the app container and a Playwright container. This keeps browser dependencies out of the production image.
 
 **Environment**: Tests run with `LLM_MOCK=true` by default for speed and determinism.
 

@@ -1345,16 +1345,20 @@ The tracked set must always cover every watched ticker **and** every held positi
 ```python
 # app/services/market_sync.py
 from fastapi import Request
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.repositories import positions as positions_repo
+from app.repositories import watchlist as watchlist_repo
 
 
-async def resync_market_tickers(request: Request) -> None:
+async def resync_market_tickers(request: Request, session: AsyncSession) -> None:
     """Make the market source track exactly watchlist ∪ open positions."""
-    watch = await watchlist_repo.all_tickers()              # from SQLite
-    held = await positions_repo.tickers_with_quantity()     # quantity > 0
+    watch = await watchlist_repo.all_tickers(session=session)            # from PostgreSQL
+    held = await positions_repo.tickers_with_quantity(session=session)   # quantity > 0
     await request.app.state.market_source.sync_tickers(set(watch) | set(held))
 ```
 
-Call it after: watchlist add, watchlist remove, any trade (a sell can close the last position in an un-watched ticker; a buy via the LLM can open one), and the LLM's watchlist changes. It costs two small SQLite queries.
+Call it after: watchlist add, watchlist remove, any trade (a sell can close the last position in an un-watched ticker; a buy via the LLM can open one), and the LLM's watchlist changes. It costs two small queries and runs inside the route's request-scoped session (PLAN §7), so it sees the route's own uncommitted writes.
 
 ---
 
@@ -1408,7 +1412,16 @@ async def health(request: Request):
     return {"status": "ok", "market": request.app.state.market_source.status()}
 ```
 
-In the full app, `DEFAULT_TICKERS` is replaced by `watchlist ∪ positions` read from SQLite after the lazy DB init, and `/api/watchlist` writes to the database before calling `resync_market_tickers` (§8). Checked live against this exact file:
+In the full app, `DEFAULT_TICKERS` is replaced by `watchlist ∪ positions` read from PostgreSQL (the entrypoint has already run `alembic upgrade head`, so the tables and seed rows exist). The lifespan opens its own session for this, because no request is in progress:
+
+```python
+    async with app.state.session_factory() as session:
+        tickers = set(await watchlist_repo.all_tickers(session=session))
+        tickers |= set(await positions_repo.tickers_with_quantity(session=session))
+    await source.start(sorted(tickers))
+```
+
+`/api/watchlist` writes to the database before calling `resync_market_tickers` (§8). Checked live against this exact file (simulator only, before the database existed):
 
 ```text
 $ curl -s localhost:8000/api/health
@@ -1428,11 +1441,14 @@ With Massive, `/api/health` looks like:
 ### 9.2 Watchlist routes
 
 ```python
-# app/routes/watchlist.py
-from fastapi import APIRouter, HTTPException, Request
+# app/api/watchlist.py
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db import get_session                       # request-scoped: commit after the route, rollback on error
 from app.market import normalize_ticker
+from app.repositories import watchlist as watchlist_repo
 from app.services.market_sync import resync_market_tickers
 
 router = APIRouter(prefix="/api/watchlist")
@@ -1443,31 +1459,39 @@ class AddTicker(BaseModel):
 
 
 @router.get("")
-async def get_watchlist(request: Request):
+async def get_watchlist(request: Request, session: AsyncSession = Depends(get_session)):
     cache = request.app.state.price_cache
     rows = []
-    for t in await watchlist_repo.all_tickers():
+    for t in await watchlist_repo.all_tickers(session=session):
         u = cache.get(t)
         rows.append({"ticker": t, **(u.to_dict() if u else {"price": None})})
     return rows
 
 
 @router.post("", status_code=201)
-async def add_ticker(body: AddTicker, request: Request):
+async def add_ticker(
+    body: AddTicker,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
     try:
         ticker = normalize_ticker(body.ticker)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    await watchlist_repo.add(ticker)                 # idempotent (UNIQUE user_id, ticker)
-    await resync_market_tickers(request)
+    await watchlist_repo.add(session=session, ticker=ticker)   # idempotent (UNIQUE user_id, ticker)
+    await resync_market_tickers(request=request, session=session)
     u = request.app.state.price_cache.get(ticker)
     return {"ticker": ticker, "price": u.price if u else None}
 
 
 @router.delete("/{ticker}", status_code=204)
-async def remove_ticker(ticker: str, request: Request):
-    await watchlist_repo.remove(ticker.strip().upper())
-    await resync_market_tickers(request)             # keeps it if a position is still held
+async def remove_ticker(
+    ticker: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    await watchlist_repo.remove(session=session, ticker=ticker.strip().upper())
+    await resync_market_tickers(request=request, session=session)   # keeps it if a position is still held
 ```
 
 ### 9.3 Trade execution: reading a price
@@ -2003,7 +2027,7 @@ if __name__ == "__main__":
 2. Create `app/market/` with the files in §4–§7, in this order: `models` → `cache` → `interface` → `seed_prices` → `simulator` → `massive_client` → `factory` → `stream` → `__init__`.
 3. Add `tests/market/` (§10); `uv run pytest tests/market` must be green before going further.
 4. Wire the lifespan, SSE router and `/api/health` (§9.1). Run `uv run uvicorn app.main:app` and `curl -N localhost:8000/api/stream/prices`.
-5. When the DB layer exists: start the source with `watchlist ∪ positions`, add `resync_market_tickers` (§8), and the watchlist routes (§9.2).
+5. When the DB layer exists (Alembic migrations and repositories, PLAN §7): start the source with `watchlist ∪ positions` read in the lifespan's own session, add `resync_market_tickers` (§8), and the watchlist routes (§9.2) using the request-scoped session.
 6. Trade execution uses `fill_price()` (§9.3); the LLM context uses `market_context()` (§9.4).
 7. With a real key: run the §6.3 example once on the free plan (expect `mode: eod`) and once on a paid plan if available (expect `mode: snapshot`).
 
