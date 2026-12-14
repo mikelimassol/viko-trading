@@ -1,7 +1,20 @@
-# Viko Trading Project - the Finance Ally
+# VikoFinAlly — AI Trading Workstation
 
-All project documentation is in the `planning` directory.
+An AI-powered trading workstation: it streams live market prices, lets you trade a simulated $10,000 portfolio, and includes an LLM chat assistant that can analyse positions and execute trades for you.
 
-The key document is PLAN.md included in full below; the market data component has been completed and is summarized in the file `planning/MARKET_DATA_SUMMARY.md` with more details in the `planning/archive` folder. Consult these docs only when required. The remainder of the platform is still to be developed.
+**Status:** planning. The application has not been built yet.
 
-@planning/PLAN.md
+## Stack
+
+- **Frontend:** Next.js (TypeScript, static export), Tailwind CSS
+- **Backend:** FastAPI (Python, uv), Server-Sent Events for live prices
+- **Database:** PostgreSQL 17 with SQLAlchemy 2.x and Alembic
+- **AI:** LiteLLM via OpenRouter
+- **Runtime:** Docker Compose (app + db) on port 8000
+
+## Documentation
+
+- [`planning/PLAN.md`](planning/PLAN.md): full project specification
+- [`planning/`](planning/): market data design and API notes
+- [`.claude/rules/database.md`](.claude/rules/database.md): database schema rules
+- [`CLAUDE.md`](CLAUDE.md): implementation status and decisions for coding agents

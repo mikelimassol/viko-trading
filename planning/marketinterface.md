@@ -328,13 +328,17 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.market import PriceCache, create_market_data_source, create_stream_router
+from app.repositories import watchlist as watchlist_repo
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     cache = PriceCache()
     source = create_market_data_source(cache)
-    tickers = await watchlist_repo.all_tickers()          # from SQLite
+    # No request is in progress, so the lifespan opens its own session.
+    # The entrypoint already ran `alembic upgrade head`, so tables and seed rows exist.
+    async with app.state.session_factory() as session:
+        tickers = await watchlist_repo.all_tickers(session=session)   # from PostgreSQL
     await source.start(tickers)
     app.state.price_cache = cache
     app.state.market_source = source
@@ -362,15 +366,23 @@ def execute_buy(cache: PriceCache, ticker: str, quantity: float) -> float:
 
 ```python
 @router.post("/api/watchlist")
-async def add_to_watchlist(body: AddTicker, request: Request):
-    await watchlist_repo.add(body.ticker)
+async def add_to_watchlist(
+    body: AddTicker,
+    request: Request,
+    session: AsyncSession = Depends(get_session),   # request-scoped: commit after the route
+):
+    await watchlist_repo.add(session=session, ticker=body.ticker)
     await request.app.state.market_source.add_ticker(body.ticker)
 
 
 @router.delete("/api/watchlist/{ticker}")
-async def remove_from_watchlist(ticker: str, request: Request):
-    await watchlist_repo.remove(ticker)
-    if not await positions_repo.holds(ticker):      # keep pricing held positions
+async def remove_from_watchlist(
+    ticker: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+):
+    await watchlist_repo.remove(session=session, ticker=ticker)
+    if not await positions_repo.holds(session=session, ticker=ticker):   # keep pricing held positions
         await request.app.state.market_source.remove_ticker(ticker)
 ```
 
